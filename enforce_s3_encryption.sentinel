@@ -1,0 +1,148 @@
+# This policy enforces that all s3 buckets use a KMS key owned by a set of provided accounts. To do this, there are several individual checks that need to happen:
+# 	1) S3 objects must be using a aws_s3_bucket_server_side_encryption_configuration resource
+#   2) aws_s3_bucket_server_side_encryption_configuration resources must use the aws:kms sse_algorithm 
+#   3) aws_s3_bucket_server_side_encryption_configuration resources must use a data-source for the KMS key lookup. Without using a datasource, it is not possible 
+#      to get the KMS key details (i.e. the account ID) during sentinal execution. 
+#   4) Validate that the KMS keys used have an account ID that matches a list of supplied, approved accounts
+# 
+
+# Imports
+
+import "tfconfig/v2" as tfconfig
+import "tfplan/v2" as tfplan
+import "tfstate/v2" as tfstate
+import "tfresources" as tf
+import "report" as report
+import "strings"
+import "collection" as collection
+import "collection/maps" as maps
+
+# Input variables
+param aws_account_list default []
+
+# Constants
+const = {
+	"policy_name":                       										"s3-require-kms-within-org",
+	"resource_aws_s3_bucket":													"aws_s3_bucket",
+	"resource_aws_s3_bucket_server_side_encryption_configuration":				"aws_s3_bucket_server_side_encryption_configuration",
+    "aws_kms_key":																"aws_kms_key",
+	"references":                        										"references",
+	"address":                          										"address",
+	"module_address":                    										"module_address",
+    "apply_server_side_encryption_by_default": 									"apply_server_side_encryption_by_default",
+    "kms_master_key_id":								 						"kms_master_key_id",
+	"module_prefix":                     										"module.",
+	"sse_algorithm":                     										"sse_algorithm",
+	"s3_encryption_violation_message": 											"S3 buckets should use KMS encryption.",
+	"server_side_encryption_configuration_datasources_violation_message":		"Server side encryption resources must use datasources to lookup their KMS key.",
+	"server_side_encryption_resources_without_kms_violation_message":			"All server side encryption resources must use a KMS key.",
+  "kms_key_not_owned_by_org_violation_message":									"All KMS keys used by S3 buckets must be owned by an approved account.",
+}
+
+# Functions
+ 
+validate_kms_key_datasources_account = func(res) {
+  reference = res.config.rule[0][const.apply_server_side_encryption_by_default][0][const.kms_master_key_id][const.references][1]
+  address = strings.trim_prefix(reference, "data.")
+  
+  datasource = tf.state(tfstate.resources).mode("data").address(address).resources
+  
+  valid_account = aws_account_list contains datasource[0].values.aws_account_id
+  return valid_account
+}
+
+build_violation_object = func(resource_addr, module_addr, message) {
+	return {
+		"address":        resource_addr,
+		"module_address": module_addr,
+		"message":        message,
+	}
+}
+
+
+# Variables
+
+violations = []
+
+config_resources = tf.config(tfconfig.resources)
+s3_bucket_resources = config_resources.type(const.resource_aws_s3_bucket).resources
+server_side_encryption_resources = config_resources.type(const.resource_aws_s3_bucket_server_side_encryption_configuration).resources
+kms_key_datasources = tf.state(tfstate.resources).mode("data").address(const.aws_kms_key)
+
+##  Get a list of s3_server_side_encryption_resources that are not using datasources
+server_side_encryption_resources_without_datasources = filter server_side_encryption_resources as _, res {
+	res.config.rule[0][const.apply_server_side_encryption_by_default][0][const.kms_master_key_id][const.references] is not defined or res.config.rule[0][const.apply_server_side_encryption_by_default][0][const.kms_master_key_id][const.references][1] not matches "^data.aws_kms_key.(.*)$"
+}
+
+## Get a list of s3_server_side_encryption_resources that are using datasources
+server_side_encryption_resources_with_datasources = filter server_side_encryption_resources as _, res {
+	res.config.rule[0][const.apply_server_side_encryption_by_default][0][const.kms_master_key_id][const.references] is  defined and res.config.rule[0][const.apply_server_side_encryption_by_default][0][const.kms_master_key_id][const.references][1] matches "^data.aws_kms_key.(.*)$"
+}
+
+## Get a list of s3_server_side_encryption_resources resources that are not using aws:kms encryption
+server_side_encryption_resources_without_kms = filter server_side_encryption_resources as _, res {
+	res.config.rule[0][const.apply_server_side_encryption_by_default][0][const.sse_algorithm].constant_value is not defined or res.config.rule[0][const.apply_server_side_encryption_by_default][0][const.sse_algorithm].constant_value not matches "aws:kms"
+}
+
+## Get list of s3_server_side_encryption_resources not using a KMS key owned by the approved list of accounts
+kms_key_datasources_not_using_approved_accounts = filter server_side_encryption_resources_with_datasources as _, res {
+  validate_kms_key_datasources_account(res) is not true
+}
+
+## Create map of s3 resource addresss using server_side_encryption
+s3_object_addresses_using_encryption_resources = map server_side_encryption_resources as _, res {
+  res.config.bucket[const.references][1]
+}
+
+## Get list of s3 bucket resources that are not using server_side_encryption
+buckets_not_using_encryption = filter s3_bucket_resources as _, res {
+	res.address not in s3_object_addresses_using_encryption_resources
+}
+
+# Build the violation lists 
+
+s3_encryption_violations_list = map buckets_not_using_encryption as _, v {
+	build_violation_object(v.address, v.module_address, const.s3_encryption_violation_message)
+}
+
+server_side_encryption_without_datasources_violations_list = map server_side_encryption_resources_without_datasources as _, v {
+	build_violation_object(v.address, v.module_address, const.server_side_encryption_configuration_datasources_violation_message)
+}
+
+server_side_encryption_resources_without_kms_violations_list = map server_side_encryption_resources_without_kms as _, v {
+	build_violation_object(v.address, v.module_address, const.server_side_encryption_resources_without_kms_violation_message)
+}
+
+server_side_encryption_resources_not_using_approved_accounts_violations_list = map kms_key_datasources_not_using_approved_accounts as _, v {
+	build_violation_object(v.address, v.module_address, const.kms_key_not_owned_by_org_violation_message)
+}
+
+summary = {
+	"policy_name": const.policy_name,
+	"violations":  s3_encryption_violations_list + server_side_encryption_without_datasources_violations_list + server_side_encryption_resources_without_kms_violations_list + server_side_encryption_resources_not_using_approved_accounts_violations_list,
+}
+
+# Outputs
+
+print(report.generate_policy_report(summary))
+
+
+check_s3_encryption = rule {
+	s3_encryption_violations_list is empty
+}
+
+check_server_side_encryption_datasource_use = rule {
+	server_side_encryption_without_datasources_violations_list is empty
+}
+
+check_server_side_encryption_kms_use = rule {
+	server_side_encryption_resources_without_kms_violations_list is empty
+}
+
+check_approved_kms_account = rule {
+	server_side_encryption_resources_not_using_approved_accounts_violations_list is empty
+}
+
+main = rule {
+	check_s3_encryption and check_server_side_encryption_datasource_use and check_server_side_encryption_kms_use and check_approved_kms_account
+}
